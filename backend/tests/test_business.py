@@ -255,3 +255,90 @@ def test_confirm_books_api():
     data = resp.json()
     assert "confirmed" in data
     assert data["confirmed"] >= 2
+
+def test_lend_timeline_descending_and_filter():
+    """调阅时间线按窗口降序返回，并能按古籍筛选。"""
+    resp = client.get("/api/timeline/lend?古籍编号=BK-0001")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert isinstance(data, list)
+    assert data and all(row["古籍编号"] == "BK-0001" for row in data)
+    starts = [row["开始时间"] for row in data if row["开始时间"]]
+    assert starts == sorted(starts, reverse=True)
+
+
+def test_reserve_window_receipt_and_retry():
+    """预约窗口回执幂等：重试只保留一次预约且不会显示已借出。"""
+    payload = {
+        "古籍编号": "BK-0001", "调阅人": "测试申请人", "调阅目的": "窗口核对",
+        "开始时间": "2026-12-06 13:00", "结束时间": "2026-12-06 15:00",
+        "申请编号": "REQ-HTTP-1",
+    }
+    first = client.post("/api/lend/windows", json=payload).json()
+    assert first["ok"] is True
+    assert first["receipt"]["受理状态"] == "已受理待办理"
+    assert first["receipt"]["实际借出"] is False
+
+    retry = client.post("/api/lend/windows", json=payload).json()
+    assert retry["duplicated"] is True
+    assert retry["receipt"]["回执编号"] == first["receipt"]["回执编号"]
+
+    surfaces = client.get("/api/timeline/lend?古籍编号=BK-0001").json()
+    matching = [row for row in surfaces if row["调阅人"] == "测试申请人"]
+    assert len(matching) == 1
+    assert matching[0]["实际借出"] is False
+
+
+def test_check_window_endpoint():
+    """窗口核对接口按具体古籍返回占用与空档。"""
+    resp = client.get(
+        "/api/lend/windows/check",
+        params={"古籍编号": "BK-0002", "开始": "2026-12-06 09:00", "结束": "2026-12-06 11:00"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["古籍编号"] == "BK-0002"
+    assert "free_windows" in data
+
+
+def test_restore_occupancy_and_conflict_board():
+    """工序占用核对与冲突汇总接口可用。"""
+    resp = client.get(
+        "/api/restore/occupancy",
+        params={"古籍编号": "BK-0001", "开始": "2026-12-06 08:00", "结束": "2026-12-06 09:00"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+
+    resp = client.get("/api/conflicts")
+    assert resp.status_code == 200
+    assert isinstance(resp.json(), list)
+
+
+def test_restore_extend_action_via_generic_actions():
+    """通用动作接口可携带延期参数，冲突时保留双方原申请。"""
+    job = client.post("/api/restore", json={"values": {
+        "古籍编号": "BK-0001", "损坏描述": "书口", "修复方案": "补洞",
+        "修复师": "张师傅", "开始日期": "2026-12-06",
+        "占用开始": "2026-12-06 08:00", "占用结束": "2026-12-06 09:00",
+    }}).json()["entry"]
+    reservation = client.post("/api/lend/windows", json={
+        "古籍编号": "BK-0001", "调阅人": "甲", "调阅目的": "校勘",
+        "开始时间": "2026-12-06 09:00", "结束时间": "2026-12-06 11:00",
+        "申请编号": "REQ-HTTP-2",
+    }).json()
+
+    resp = client.post(f"/api/restore/{job['id']}/actions", json={
+        "action": "延长工序安排", "values": {"占用结束": "2026-12-06 10:00"},
+    })
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["entry"]["占用结束"] == "2026-12-06 10:00"
+    assert "冲突" in data["message"] or "冲突" in str(data.get("entry", {}))
+
+    # 两份原申请都还在
+    assert client.get(f"/api/restore/{job['id']}").status_code == 200
+    lend_row = client.get("/api/lend?size=200").json()["items"]
+    assert any(row["调阅人"] == "甲" for row in lend_row)
